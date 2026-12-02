@@ -17,8 +17,12 @@ import androidx.annotation.NonNull;
 import com.it_nomads.fluttersecurestorage.ciphers.KeyCipher;
 import com.it_nomads.fluttersecurestorage.ciphers.StorageCipher;
 import com.it_nomads.fluttersecurestorage.ciphers.StorageCipherFactory;
+import com.google.crypto.tink.Aead;
+import com.google.crypto.tink.integration.android.AndroidKeystoreKmsClient;
 import com.it_nomads.fluttersecurestorage.crypto.EncryptedSharedPreferences;
 import com.it_nomads.fluttersecurestorage.crypto.MasterKey;
+import com.it_nomads.fluttersecurestorage.recovery.EncryptedPrefsEntryReader;
+import com.it_nomads.fluttersecurestorage.recovery.RecoveredEntries;
 
 import java.io.IOException;
 import java.nio.charset.Charset;
@@ -122,7 +126,14 @@ public class FlutterSecureStorage {
         return all;
     }
 
+    private void rejectInRecoveryMode(String operation) {
+        if (config != null && config.isRecoveryMode()) {
+            throw new IllegalStateException("Recovery mode is read-only: " + operation + " is disabled");
+        }
+    }
+
     public void write(String key, String value) throws Exception {
+        rejectInRecoveryMode("write");
         try {
             writeUnsafe(key, value);
         } catch (Exception e) {
@@ -147,12 +158,14 @@ public class FlutterSecureStorage {
     }
 
     public void delete(String key) {
+        rejectInRecoveryMode("delete");
         SharedPreferences.Editor editor = preferences.edit();
         editor.remove(key);
         editor.apply();
     }
 
     public void deleteAll() {
+        rejectInRecoveryMode("deleteAll");
         SharedPreferences.Editor editor = preferences.edit();
         editor.clear();
         editor.apply();
@@ -1337,7 +1350,7 @@ public class FlutterSecureStorage {
      * @return true if data was deleted and operation should be retried, false otherwise
      */
     private boolean handleStorageError(String operation, String key, Exception error) {
-        final boolean deleteOnFailure = config.shouldDeleteOnFailure();
+        final boolean deleteOnFailure = config.shouldDeleteOnFailure() && !config.isRecoveryMode();
         final String target = (key != null) ? "key '" + key + "'" : "all data";
 
         Log.e(TAG, String.format(
@@ -1387,14 +1400,14 @@ public class FlutterSecureStorage {
      * Systematic recovery method that tries all known cipher algorithms to decrypt data.
      * Used in recovery mode when normal readAll() fails or returns empty.
      *
-     * @return Map of decrypted key-value pairs from the first successful algorithm, plus __DEBUG_LOG__
+     * @return Map of decrypted key-value pairs merged across every algorithm, plus __DEBUG_LOG__
      * @throws Exception if all recovery attempts fail
      */
     public Map<String, String> systematicRecovery() throws Exception {
         StringBuilder debugLog = new StringBuilder();
 
         debugLog.append("============================================================\n");
-        debugLog.append(">>> SYSTEMATIC CIPHER RECOVERY v1.3 <<<\n");
+        debugLog.append(">>> SYSTEMATIC CIPHER RECOVERY v1.4 <<<\n");
         debugLog.append("============================================================\n");
 
         // Up-front inventory: Keystore aliases (with attributes), config prefs, full
@@ -1442,8 +1455,7 @@ public class FlutterSecureStorage {
         debugLog.append("[INFO] Found ").append(allStoredData.size()).append(" keys in raw storage\n");
         debugLog.append("[INFO] Initializing recovery sequence...\n\n");
 
-        Map<String, String> recoveredData = new HashMap<>();
-        String successfulAlgorithm = null;
+        RecoveredEntries recovered = new RecoveredEntries();
         int attemptNumber = 0;
 
         // Try each cipher algorithm systematically
@@ -1454,17 +1466,9 @@ public class FlutterSecureStorage {
             debugLog.append("------------------------------------------------------------\n");
 
             try {
-                // Attempt to decrypt all data with this algorithm
-                Map<String, String> recovered = tryDecryptAllWith(algo, allStoredData, debugLog);
-
-                if (!recovered.isEmpty()) {
-                    debugLog.append("[STATUS] *** SUCCESS ***\n\n");
-                    recoveredData = recovered;
-                    successfulAlgorithm = algo.name;
-                    break;
-                } else {
-                    debugLog.append("[STATUS] *** FAILED ***\n\n");
-                }
+                Map<String, ?> candidates = algo.tryESP ? allStoredData : unrecovered(allStoredData, recovered);
+                Map<String, String> found = tryDecryptAllWith(algo, candidates, debugLog);
+                appendAttemptStatus(debugLog, found.size(), recovered.merge(algo.name, found, debugLog));
             } catch (Exception e) {
                 debugLog.append("[ERROR] ").append(e.getMessage()).append("\n");
                 debugLog.append("[STATUS] *** FAILED ***\n\n");
@@ -1475,37 +1479,34 @@ public class FlutterSecureStorage {
         // Catches the channel-collision scenario where the OAEP key was created under
         // an unexpected alias (e.g. wrong channel name during migration), so none of
         // the hardcoded alias lookups above found it.
-        if (recoveredData.isEmpty()) {
+        Map<String, ?> remaining = unrecovered(allStoredData, recovered);
+        if (!remaining.isEmpty()) {
             attemptNumber++;
             debugLog.append("------------------------------------------------------------\n");
             debugLog.append("[ATTEMPT ").append(attemptNumber).append("] Trying algorithm: KEYSTORE_ENUM\n");
             debugLog.append("------------------------------------------------------------\n");
             try {
-                Map<String, String> recovered = tryKeystoreEnumeration(allStoredData, debugLog);
-                if (!recovered.isEmpty()) {
-                    debugLog.append("[STATUS] *** SUCCESS ***\n\n");
-                    recoveredData = recovered;
-                    successfulAlgorithm = "KEYSTORE_ENUM";
-                } else {
-                    debugLog.append("[STATUS] *** FAILED ***\n\n");
-                }
+                Map<String, String> found = tryKeystoreEnumeration(remaining, debugLog);
+                appendAttemptStatus(debugLog, found.size(), recovered.merge("KEYSTORE_ENUM", found, debugLog));
             } catch (Exception e) {
                 debugLog.append("[ERROR] ").append(e.getMessage()).append("\n");
                 debugLog.append("[STATUS] *** FAILED ***\n\n");
             }
         }
 
-        // Final result
+        Map<String, String> recoveredData = recovered.values();
         debugLog.append("============================================================\n");
-        if (successfulAlgorithm != null) {
-            debugLog.append(">>> RECOVERY COMPLETE <<<\n");
-            debugLog.append(">>> Algorithm: ").append(successfulAlgorithm).append("\n");
-            debugLog.append(">>> Keys recovered: ").append(recoveredData.size()).append("\n");
-        } else {
-            debugLog.append(">>> RECOVERY COMPLETE <<<\n");
+        debugLog.append(">>> RECOVERY COMPLETE <<<\n");
+        if (recoveredData.isEmpty()) {
             debugLog.append(">>> No algorithm succeeded\n");
-            debugLog.append(">>> Keys recovered: 0\n");
+        } else {
+            for (Map.Entry<String, String> entry : recovered.methods().entrySet()) {
+                debugLog.append(">>> ").append(entry.getKey()).append(": ").append(entry.getValue()).append("\n");
+            }
         }
+        debugLog.append(">>> Keys recovered: ").append(recoveredData.size()).append("\n");
+        debugLog.append(">>> Stored entries still unrecovered: ")
+                .append(unrecovered(allStoredData, recovered).size()).append("\n");
         debugLog.append("============================================================\n");
 
         // Always include debug log in result
@@ -1516,6 +1517,34 @@ public class FlutterSecureStorage {
         Log.i(TAG, debugLog.toString());
 
         return finalResult;
+    }
+
+    private static void appendAttemptStatus(StringBuilder debugLog, int found, int added) {
+        debugLog.append("[STATUS] ").append(found > 0 ? "*** SUCCESS ***" : "*** FAILED ***")
+                .append(" (decrypted: ").append(found).append(", newly recovered: ").append(added).append(")\n\n");
+    }
+
+    private String logicalName(String storedName) {
+        String name = storedName.replaceFirst(config.getSharedPreferencesKeyPrefix() + '_', "");
+        return name.endsWith("_BACKUP") ? name.substring(0, name.length() - "_BACKUP".length()) : name;
+    }
+
+    private Map<String, Object> unrecovered(Map<String, ?> stored, RecoveredEntries recovered) {
+        Map<String, Object> remaining = new HashMap<>();
+        for (Map.Entry<String, ?> entry : stored.entrySet()) {
+            String storedName = entry.getKey();
+            if (storedName == null || !storedName.contains(config.getSharedPreferencesKeyPrefix())) {
+                continue;
+            }
+            if (!recovered.contains(logicalName(storedName))) {
+                remaining.put(storedName, entry.getValue());
+            }
+        }
+        return remaining;
+    }
+
+    private Aead existingEncryptedPrefsMasterKey() throws GeneralSecurityException {
+        return new AndroidKeystoreKmsClient().getAead("android-keystore://" + MasterKey.DEFAULT_MASTER_KEY_ALIAS);
     }
 
     /**
@@ -1548,50 +1577,27 @@ public class FlutterSecureStorage {
         // ESP algorithms: ONLY try ESP, no custom fallback
         if (algo.tryESP) {
             debugLog.append("  [CONFIG] Encryption: EncryptedSharedPreferences (Tink)\n");
-            debugLog.append("  [SCAN] Initializing ESP manager...\n");
+            debugLog.append("  [SCAN] Reading encrypted-preferences entries one by one (read-only)...\n");
 
-            try {
-                SharedPreferences encryptedPreferences = initializeEncryptedSharedPreferencesManager(context);
-                Map<String, ?> espData = encryptedPreferences.getAll();
+            Map<String, String> espData = EncryptedPrefsEntryReader.read(
+                    storedData,
+                    config.getSharedPreferencesName(),
+                    this::existingEncryptedPrefsMasterKey,
+                    debugLog);
 
-                debugLog.append("  [READ] Found ").append(espData.size()).append(" total keys in ESP storage\n");
-
-                int espAttempted = 0;
-                int espSucceeded = 0;
-
-                for (Map.Entry<String, ?> entry : espData.entrySet()) {
-                    String fullKey = entry.getKey();
-
-                    // Skip non-data keys
-                    if (!fullKey.contains(config.getSharedPreferencesKeyPrefix())) {
-                        continue;
-                    }
-
-                    espAttempted++;
-                    String actualKey = fullKey.replaceFirst(config.getSharedPreferencesKeyPrefix() + '_', "");
-                    String value = (String) entry.getValue();
-
-                    if (value != null) {
-                        // ESP already decrypts automatically when reading
-                        result.put(actualKey, value);
-                        espSucceeded++;
-                        debugLog.append("  [OK] ").append(actualKey).append(": Decrypted successfully\n");
-                    } else {
-                        debugLog.append("  [FAIL] ").append(actualKey).append(": Null value\n");
-                    }
+            for (Map.Entry<String, String> entry : espData.entrySet()) {
+                String fullKey = entry.getKey();
+                if (!fullKey.contains(config.getSharedPreferencesKeyPrefix())) {
+                    debugLog.append("  [SKIP] ").append(fullKey).append(": no plugin key prefix\n");
+                    continue;
                 }
-
-                debugLog.append("  [RESULT] Keys attempted: ").append(espAttempted).append(" | Keys decrypted: ").append(espSucceeded).append("\n");
-
-                // Return immediately - NO custom cipher fallback for ESP
-                return result;
-
-            } catch (Exception e) {
-                debugLog.append("  [ERROR] ESP initialization failed: ").append(e.getMessage()).append("\n");
-                debugLog.append("  [RESULT] Keys attempted: 0 | Keys decrypted: 0\n");
-                // Return empty - NO custom cipher fallback for ESP
-                return new HashMap<>();
+                String actualKey = fullKey.replaceFirst(config.getSharedPreferencesKeyPrefix() + '_', "");
+                result.put(actualKey, entry.getValue());
+                debugLog.append("  [OK] ").append(actualKey).append(": Decrypted successfully\n");
             }
+
+            debugLog.append("  [RESULT] Keys decrypted: ").append(result.size()).append("\n");
+            return result;
         }
 
         // Custom cipher algorithms: ONLY try custom cipher, no ESP
@@ -1835,12 +1841,13 @@ public class FlutterSecureStorage {
         // Full cartesian: GCM (12+16 IV via tryDecryptWithRawAesKey), CBC-PKCS7,
         // CBC-NoPadding (strip padding manually), CTR. Every mode that has ever
         // plausibly encrypted FSS data, plus exploratory fallbacks.
-        String[] storageAlgos = {
-                "AES/GCM/NoPadding",
-                "AES/CBC/PKCS7Padding",
-                "AES/CBC/NoPadding",
-                "AES/CTR/NoPadding",
+        String[][] storagePasses = {
+                {"AES/GCM/NoPadding", "AES/CBC/PKCS7Padding"},
+                {"AES/CBC/NoPadding", "AES/CTR/NoPadding"},
         };
+
+        List<SecretKey> unwrappedKeys = new ArrayList<>();
+        List<String> unwrappedLabels = new ArrayList<>();
 
         for (String alias : aliasList) {
             Key privKey = ks.getKey(alias, null);
@@ -1900,19 +1907,8 @@ public class FlutterSecureStorage {
                                  .append(" blob=").append(blobName)
                                  .append(" wrappedLen=").append(wrappedKeyBytes.length).append("\n");
 
-                        for (String storageAlgo : storageAlgos) {
-                            Map<String, String> result = tryDecryptWithRawAesKey(
-                                    aesKey, storageAlgo, storedData, debugLog);
-                            debugLog.append("  [STORAGE] ").append(storageAlgo)
-                                     .append(" → ").append(result.size()).append(" key(s) decrypted\n");
-                            if (!result.isEmpty()) {
-                                debugLog.append("  [SUCCESS] alias=").append(alias)
-                                         .append(" mode=").append(mode)
-                                         .append(" blob=").append(blobName)
-                                         .append(" storage=").append(storageAlgo).append("\n");
-                                return result;
-                            }
-                        }
+                        unwrappedKeys.add(aesKey);
+                        unwrappedLabels.add("alias=" + alias + " mode=" + mode + " blob=" + blobName);
                     } catch (Exception e) {
                         debugLog.append("  [FAIL] alias=").append(alias)
                                  .append(" mode=").append(mode)
@@ -1925,8 +1921,29 @@ public class FlutterSecureStorage {
             }
         }
 
-        debugLog.append("  [INFO] No Keystore alias could decrypt any data\n");
-        return new HashMap<>();
+        RecoveredEntries enumerated = new RecoveredEntries();
+        for (String[] storageAlgos : storagePasses) {
+            for (int i = 0; i < unwrappedKeys.size(); i++) {
+                for (String storageAlgo : storageAlgos) {
+                    Map<String, ?> candidates = unrecovered(storedData, enumerated);
+                    if (candidates.isEmpty()) {
+                        return enumerated.values();
+                    }
+                    Map<String, String> result = tryDecryptWithRawAesKey(
+                            unwrappedKeys.get(i), storageAlgo, candidates, debugLog);
+                    debugLog.append("  [STORAGE] ").append(unwrappedLabels.get(i))
+                             .append(" storage=").append(storageAlgo)
+                             .append(" → ").append(result.size()).append(" key(s) decrypted\n");
+                    enumerated.merge("KEYSTORE_ENUM " + unwrappedLabels.get(i) + " storage=" + storageAlgo,
+                            result, debugLog);
+                }
+            }
+        }
+
+        if (enumerated.isEmpty()) {
+            debugLog.append("  [INFO] No Keystore alias could decrypt any data\n");
+        }
+        return enumerated.values();
     }
 
     /**
@@ -2333,21 +2350,13 @@ public class FlutterSecureStorage {
             debugLog.append("  [ERROR] reading keysets: ").append(e.getClass().getSimpleName()).append("\n");
         }
 
-        // Attempt ESP init and surface the *specific* failure type.
         try {
-            SharedPreferences esp = initializeEncryptedSharedPreferencesManager(context);
-            int count = esp.getAll().size();
-            debugLog.append("  ESP init OK (").append(count).append(" entries accessible)\n");
-        } catch (Throwable t) {
-            Throwable cause = t;
-            int depth = 0;
-            while (cause != null && depth < 6) {
-                debugLog.append("  ESP init failure [depth ").append(depth).append("]: ")
-                         .append(cause.getClass().getName())
-                         .append(" — ").append(cause.getMessage()).append("\n");
-                cause = cause.getCause();
-                depth++;
-            }
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            debugLog.append("  master key alias ").append(MasterKey.DEFAULT_MASTER_KEY_ALIAS).append(" → ")
+                     .append(ks.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS) ? "present" : "absent").append("\n");
+        } catch (Exception e) {
+            debugLog.append("  [ERROR] checking master key alias: ").append(e.getClass().getSimpleName()).append("\n");
         }
         debugLog.append("\n");
     }
@@ -2416,16 +2425,7 @@ public class FlutterSecureStorage {
             backup.put("configData", new HashMap<>(configPrefs.getAll()));
             Log.i(TAG, "Exported config data (algorithm markers)");
 
-            // 3. Try to export ESP data (if it exists)
-            try {
-                SharedPreferences espPrefs = initializeEncryptedSharedPreferencesManager(context);
-                // ESP data is auto-decrypted, but we'll include it anyway
-                backup.put("espData", new HashMap<>(espPrefs.getAll()));
-                Log.i(TAG, "Exported " + espPrefs.getAll().size() + " keys from ESP storage");
-            } catch (Exception e) {
-                Log.i(TAG, "No ESP data found (this is normal if not using ESP)");
-                backup.put("espData", new HashMap<>());
-            }
+            backup.put("espData", new HashMap<>());
 
             // 4. Metadata
             backup.put("exportTimestamp", System.currentTimeMillis());

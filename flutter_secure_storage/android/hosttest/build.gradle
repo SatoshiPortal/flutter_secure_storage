@@ -1,0 +1,35 @@
+plugins {
+    id 'java'
+}
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+sourceSets {
+    main {
+        java {
+            srcDirs = ['../src/main/java']
+            include 'com/it_nomads/fluttersecurestorage/recovery/**'
+        }
+    }
+}
+
+dependencies {
+    implementation 'com.google.crypto.tink:tink-android:1.19.0'
+    testImplementation 'com.google.crypto.tink:tink-android:1.19.0'
+    testImplementation 'junit:junit:4.13.2'
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+tasks.named('test') {
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat 'full'
+    }
+}

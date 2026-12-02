@@ -248,7 +248,7 @@ public class FlutterSecureStoragePlugin implements MethodCallHandler, FlutterPlu
                                 break;
                         }
                     } catch (Exception e) {
-                        if (config.shouldDeleteOnFailure()) {
+                        if (config.shouldDeleteOnFailure() && !config.isRecoveryMode()) {
                             try {
                                 secureStorage.deleteAll();
                                 result.success("Data has been reset");

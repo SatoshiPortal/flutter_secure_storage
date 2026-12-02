@@ -34,7 +34,9 @@ class KeyCipherImplementationRSA18 implements KeyCipher {
         this.context = context;
         this.config = config;
         keyAlias = createKeyAlias();
-        createRSAKeysIfNeeded(context);
+        if (!config.isRecoveryMode()) {
+            createRSAKeysIfNeeded(context);
+        }
     }
 
     protected String createKeyAlias() {
