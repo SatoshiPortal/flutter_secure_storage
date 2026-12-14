@@ -21,7 +21,11 @@ import com.google.crypto.tink.Aead;
 import com.google.crypto.tink.integration.android.AndroidKeystoreKmsClient;
 import com.it_nomads.fluttersecurestorage.crypto.EncryptedSharedPreferences;
 import com.it_nomads.fluttersecurestorage.crypto.MasterKey;
+import com.it_nomads.fluttersecurestorage.recovery.Causes;
 import com.it_nomads.fluttersecurestorage.recovery.EncryptedPrefsEntryReader;
+import com.it_nomads.fluttersecurestorage.recovery.KeyUnwrapSweep;
+import com.it_nomads.fluttersecurestorage.recovery.Plaintext;
+import com.it_nomads.fluttersecurestorage.recovery.RawKeyDecryptor;
 import com.it_nomads.fluttersecurestorage.recovery.RecoveredEntries;
 
 import java.io.IOException;
@@ -30,12 +34,19 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.Key;
 import java.security.KeyStore;
+import java.security.KeyFactory;
 import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.SecureRandom;
+import java.security.cert.Certificate;
+import java.security.spec.AlgorithmParameterSpec;
+import java.security.spec.X509EncodedKeySpec;
 import java.security.spec.MGF1ParameterSpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -47,6 +58,7 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.OAEPParameterSpec;
 import javax.crypto.spec.PSource;
+import javax.crypto.spec.SecretKeySpec;
 
 public class FlutterSecureStorage {
 
@@ -1407,7 +1419,7 @@ public class FlutterSecureStorage {
         StringBuilder debugLog = new StringBuilder();
 
         debugLog.append("============================================================\n");
-        debugLog.append(">>> SYSTEMATIC CIPHER RECOVERY v1.4 <<<\n");
+        debugLog.append(">>> SYSTEMATIC CIPHER RECOVERY v1.5 <<<\n");
         debugLog.append("============================================================\n");
 
         // Up-front inventory: Keystore aliases (with attributes), config prefs, full
@@ -1419,9 +1431,14 @@ public class FlutterSecureStorage {
         // commit 6530befd — earlier builds could leave dataSource with mixed
         // cipher generations and orphaned wrapped-key blobs; the _BACKUP scan is
         // the recovery path when rollback preserved them.
+        DeviceInventory.appendDevice(context, debugLog);
         appendKeystoreInventory(debugLog);
         appendConfigPrefsInventory(debugLog);
         appendFullStorageEnumeration(debugLog);
+        DeviceInventory.appendAllPrefs(context,
+                Arrays.asList(config.getSharedPreferencesName(), "FlutterSecureKeyStorage", SHARED_PREFERENCES_CONFIG_NAME),
+                debugLog);
+        DeviceInventory.appendFiles(context, debugLog);
         appendBackupAndMigratedScan(debugLog);
         appendBlobSanity(debugLog);
         appendTinkKeysetProbe(debugLog);
@@ -1505,8 +1522,11 @@ public class FlutterSecureStorage {
             }
         }
         debugLog.append(">>> Keys recovered: ").append(recoveredData.size()).append("\n");
-        debugLog.append(">>> Stored entries still unrecovered: ")
-                .append(unrecovered(allStoredData, recovered).size()).append("\n");
+        Map<String, Object> lost = unrecovered(allStoredData, recovered);
+        debugLog.append(">>> Stored entries still unrecovered: ").append(lost.size()).append("\n");
+        for (String storedName : lost.keySet()) {
+            debugLog.append(">>>   ").append(logicalName(storedName)).append("\n");
+        }
         debugLog.append("============================================================\n");
 
         // Always include debug log in result
@@ -1555,7 +1575,44 @@ public class FlutterSecureStorage {
             config.getSharedPreferencesName(),
             Context.MODE_PRIVATE
         );
-        return dataPrefs.getAll();
+        Map<String, Object> all = new LinkedHashMap<>(dataPrefs.getAll());
+        for (String file : otherDataFiles()) {
+            try {
+                Map<String, ?> entries = context.getSharedPreferences(file, Context.MODE_PRIVATE).getAll();
+                for (Map.Entry<String, ?> entry : entries.entrySet()) {
+                    String name = entry.getKey();
+                    if (name != null && name.contains(config.getSharedPreferencesKeyPrefix())
+                            && entry.getValue() instanceof String && !all.containsKey(name)) {
+                        all.put(name, entry.getValue());
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return all;
+    }
+
+    private List<String> otherDataFiles() {
+        List<String> files = new ArrayList<>();
+        for (String file : DeviceInventory.prefsFiles(context)) {
+            if (!file.equals(config.getSharedPreferencesName())
+                    && !file.equals(SHARED_PREFERENCES_CONFIG_NAME)
+                    && !file.startsWith("FlutterSecureKeyStorage")) {
+                files.add(file);
+            }
+        }
+        return files;
+    }
+
+    private List<String> keyStorageFiles() {
+        List<String> files = new ArrayList<>();
+        files.add("FlutterSecureKeyStorage");
+        for (String file : DeviceInventory.prefsFiles(context)) {
+            if (file.startsWith("FlutterSecureKeyStorage") && !files.contains(file)) {
+                files.add(file);
+            }
+        }
+        return files;
     }
 
     /**
@@ -1579,11 +1636,29 @@ public class FlutterSecureStorage {
             debugLog.append("  [CONFIG] Encryption: EncryptedSharedPreferences (Tink)\n");
             debugLog.append("  [SCAN] Reading encrypted-preferences entries one by one (read-only)...\n");
 
-            Map<String, String> espData = EncryptedPrefsEntryReader.read(
+            Map<String, String> espData = new LinkedHashMap<>(EncryptedPrefsEntryReader.read(
                     storedData,
                     config.getSharedPreferencesName(),
                     this::existingEncryptedPrefsMasterKey,
-                    debugLog);
+                    debugLog));
+            for (String file : otherDataFiles()) {
+                try {
+                    Map<String, ?> entries = context.getSharedPreferences(file, Context.MODE_PRIVATE).getAll();
+                    if (!entries.containsKey(EncryptedPrefsEntryReader.KEY_KEYSET)) {
+                        continue;
+                    }
+                    debugLog.append("  [ESP] Encrypted-preferences keysets also found in file ").append(file).append("\n");
+                    Map<String, String> more = EncryptedPrefsEntryReader.read(
+                            entries, file, this::existingEncryptedPrefsMasterKey, debugLog);
+                    for (Map.Entry<String, String> entry : more.entrySet()) {
+                        if (!espData.containsKey(entry.getKey())) {
+                            espData.put(entry.getKey(), entry.getValue());
+                        }
+                    }
+                } catch (Exception e) {
+                    debugLog.append("  [ESP] File ").append(file).append(": ").append(Causes.describe(e)).append("\n");
+                }
+            }
 
             for (Map.Entry<String, String> entry : espData.entrySet()) {
                 String fullKey = entry.getKey();
@@ -1674,7 +1749,7 @@ public class FlutterSecureStorage {
                     debugLog.append("  [KEYBLOB] ✓ Success with: ").append(blobName).append("\n");
                     break;
                 } catch (Exception e) {
-                    debugLog.append("  [KEYBLOB] ✗ Failed '").append(blobName).append("': ").append(e.getMessage()).append("\n");
+                    debugLog.append("  [KEYBLOB] ✗ Failed '").append(blobName).append("': ").append(Causes.describe(e)).append("\n");
                 }
             }
         }
@@ -1692,7 +1767,7 @@ public class FlutterSecureStorage {
                         debugLog.append("  [KEYBLOB] ✓ Success with: ").append(backupBlobName).append("\n");
                         break;
                     } catch (Exception e) {
-                        debugLog.append("  [KEYBLOB] ✗ Failed '").append(backupBlobName).append("': ").append(e.getMessage()).append("\n");
+                        debugLog.append("  [KEYBLOB] ✗ Failed '").append(backupBlobName).append("': ").append(Causes.describe(e)).append("\n");
                     }
                 }
             }
@@ -1719,7 +1794,7 @@ public class FlutterSecureStorage {
                     debugLog.append("  [KEYBLOB] ✓ Success with: ").append(blobName).append("\n");
                     break;
                 } catch (Exception e) {
-                    debugLog.append("  [KEYBLOB] ✗ Failed '").append(blobName).append("': ").append(e.getMessage()).append("\n");
+                    debugLog.append("  [KEYBLOB] ✗ Failed '").append(blobName).append("': ").append(Causes.describe(e)).append("\n");
                 }
             }
         }
@@ -1779,12 +1854,14 @@ public class FlutterSecureStorage {
                          .append("\n");
 
                 byte[] decryptedBytes = storageCipher.decrypt(encryptedData);
-                String decrypted = new String(decryptedBytes, charset);
+                String decrypted = Plaintext.strictUtf8(decryptedBytes);
 
                 if (decrypted != null) {
                     result.put(actualKey, decrypted);
                     succeeded++;
                     debugLog.append("  [OK] ").append(actualKey).append(": Decrypted successfully\n");
+                } else {
+                    debugLog.append("  [FAIL] ").append(actualKey).append(": decrypted bytes are not text, wrong key\n");
                 }
             } catch (Exception e) {
                 // Key failed to decrypt with this cipher - continue to next key
@@ -1802,255 +1879,215 @@ public class FlutterSecureStorage {
     }
 
     /**
-     * Enumerates every RSA key currently in the Android Keystore and tries each one
-     * against every key blob found in FlutterSecureKeyStorage, using both OAEP and
-     * PKCS1 unwrap modes and both GCM and CBC storage ciphers.
+     * Last attempt: every key in the Android Keystore against every wrapped-key
+     * blob in every key-storage file, in every unwrap mode, then every recovered
+     * AES key against every entry still unread.
      *
-     * This catches the channel-collision scenario where FSS created its OAEP key under
-     * an unexpected Keystore alias (because the wrong channel name was active during
-     * migration), so all hardcoded-alias attempts in the standard recovery flow fail.
+     * Read-only. Each RSA key is first checked against itself: a fresh random
+     * value is wrapped with its public half and unwrapped with its private half.
+     * That tells a key that no longer works on this device apart from a blob that
+     * was made for a different key.
      */
     private Map<String, String> tryKeystoreEnumeration(
             Map<String, ?> storedData, StringBuilder debugLog) throws Exception {
 
-        debugLog.append("  [INFO] Enumerating all Android Keystore entries...\n");
-
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
 
-        Enumeration<String> aliases = ks.aliases();
         List<String> aliasList = new ArrayList<>();
+        Enumeration<String> aliases = ks.aliases();
         while (aliases.hasMoreElements()) aliasList.add(aliases.nextElement());
+        debugLog.append("  [INFO] Keystore aliases: ").append(aliasList.size()).append("\n");
 
-        debugLog.append("  [INFO] Found ").append(aliasList.size()).append(" alias(es):\n");
-        for (String alias : aliasList) {
-            debugLog.append("  [ALIAS]   - ").append(alias).append("\n");
-        }
-
-        SharedPreferences keyStoragePrefs = context.getSharedPreferences(
-                "FlutterSecureKeyStorage", Context.MODE_PRIVATE);
-        Map<String, String> keyBlobs = new HashMap<>();
-        for (Map.Entry<String, ?> e : keyStoragePrefs.getAll().entrySet()) {
-            if (e.getValue() instanceof String) keyBlobs.put(e.getKey(), (String) e.getValue());
-        }
-        debugLog.append("  [INFO] Found ").append(keyBlobs.size()).append(" blob(s) to try:\n");
-        for (String name : keyBlobs.keySet()) {
-            debugLog.append("  [BLOB]   - ").append(name).append("\n");
-        }
-
-        // Full cartesian: GCM (12+16 IV via tryDecryptWithRawAesKey), CBC-PKCS7,
-        // CBC-NoPadding (strip padding manually), CTR. Every mode that has ever
-        // plausibly encrypted FSS data, plus exploratory fallbacks.
-        String[][] storagePasses = {
-                {"AES/GCM/NoPadding", "AES/CBC/PKCS7Padding"},
-                {"AES/CBC/NoPadding", "AES/CTR/NoPadding"},
-        };
-
-        List<SecretKey> unwrappedKeys = new ArrayList<>();
-        List<String> unwrappedLabels = new ArrayList<>();
-
-        for (String alias : aliasList) {
-            Key privKey = ks.getKey(alias, null);
-            if (!(privKey instanceof PrivateKey)) continue;
-            if (!"RSA".equals(privKey.getAlgorithm())) continue;
-
-            debugLog.append("  [TRY] RSA alias: ").append(alias).append("\n");
-
-            // Three unwrap modes: OAEP with MGF1=SHA-1 (current FSS default), OAEP with
-            // MGF1=SHA-256 (some fss forks / certain Android builds wrap with this — the
-            // "RSA/ECB/OAEPWithSHA-256AndMGF1Padding" name is ambiguous on the MGF hash),
-            // and PKCS#1 v1.5. Matters because if the wrap side used MGF1=SHA-256 and the
-            // unwrap uses MGF1=SHA-1 (or vice versa), unwrap silently fails with
-            // "Failed to unwrap key" — which is exactly what we're seeing for the
-            // AES-prefixed blob in user reports.
-            String[] unwrapModes = {"OAEP_MGF1_SHA1", "OAEP_MGF1_SHA256", "PKCS1"};
-            for (String mode : unwrapModes) {
-                for (Map.Entry<String, String> blobEntry : keyBlobs.entrySet()) {
-                    String blobName = blobEntry.getKey();
-                    String blobValue = blobEntry.getValue();
-                    byte[] wrappedKeyBytes;
+        Map<String, byte[]> blobs = new LinkedHashMap<>();
+        Map<String, Map<String, byte[]>> keyStorageEntries = new LinkedHashMap<>();
+        for (String file : keyStorageFiles()) {
+            Map<String, byte[]> decoded = new LinkedHashMap<>();
+            try {
+                for (Map.Entry<String, ?> e : context.getSharedPreferences(file, Context.MODE_PRIVATE).getAll().entrySet()) {
+                    if (!(e.getValue() instanceof String)) continue;
                     try {
-                        wrappedKeyBytes = Base64.decode(blobValue, 0);
-                    } catch (Exception e) {
-                        debugLog.append("  [FAIL] alias=").append(alias)
-                                 .append(" mode=").append(mode)
-                                 .append(" blob=").append(blobName)
-                                 .append(": Base64 decode failed — ").append(e.getMessage()).append("\n");
-                        continue;
-                    }
-
-                    try {
-                        Cipher unwrapCipher;
-                        if ("OAEP_MGF1_SHA1".equals(mode)) {
-                            unwrapCipher = Cipher.getInstance(
-                                    "RSA/ECB/OAEPPadding", "AndroidKeyStoreBCWorkaround");
-                            unwrapCipher.init(Cipher.UNWRAP_MODE, (PrivateKey) privKey,
-                                    new OAEPParameterSpec("SHA-256", "MGF1",
-                                            MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT));
-                        } else if ("OAEP_MGF1_SHA256".equals(mode)) {
-                            unwrapCipher = Cipher.getInstance(
-                                    "RSA/ECB/OAEPPadding", "AndroidKeyStoreBCWorkaround");
-                            unwrapCipher.init(Cipher.UNWRAP_MODE, (PrivateKey) privKey,
-                                    new OAEPParameterSpec("SHA-256", "MGF1",
-                                            MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT));
-                        } else {
-                            unwrapCipher = Cipher.getInstance(
-                                    "RSA/ECB/PKCS1Padding", "AndroidKeyStoreBCWorkaround");
-                            unwrapCipher.init(Cipher.UNWRAP_MODE, (PrivateKey) privKey);
+                        byte[] bytes = Base64.decode((String) e.getValue(), Base64.DEFAULT);
+                        decoded.put(e.getKey(), bytes);
+                        if (bytes.length >= 128) {
+                            blobs.put(file + "::" + e.getKey(), bytes);
                         }
+                    } catch (RuntimeException decodeError) {
+                        debugLog.append("  [BLOB] ").append(file).append("::").append(e.getKey())
+                                .append(": not base64\n");
+                    }
+                }
+            } catch (Exception e) {
+                debugLog.append("  [BLOB] file ").append(file).append(": ").append(Causes.describe(e)).append("\n");
+            }
+            keyStorageEntries.put(file, decoded);
+        }
+        debugLog.append("  [INFO] Wrapped-key blobs: ").append(blobs.size()).append("\n");
+        for (Map.Entry<String, byte[]> blob : blobs.entrySet()) {
+            debugLog.append("  [BLOB]   - ").append(blob.getKey())
+                    .append(" (").append(blob.getValue().length).append(" bytes)\n");
+        }
 
-                        SecretKey aesKey = (SecretKey) unwrapCipher.unwrap(
-                                wrappedKeyBytes, "AES", Cipher.SECRET_KEY);
+        List<SecretKey> keys = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
 
-                        debugLog.append("  [UNWRAP] ✓ alias=").append(alias)
-                                 .append(" mode=").append(mode)
-                                 .append(" blob=").append(blobName)
-                                 .append(" wrappedLen=").append(wrappedKeyBytes.length).append("\n");
-
-                        unwrappedKeys.add(aesKey);
-                        unwrappedLabels.add("alias=" + alias + " mode=" + mode + " blob=" + blobName);
-                    } catch (Exception e) {
-                        debugLog.append("  [FAIL] alias=").append(alias)
-                                 .append(" mode=").append(mode)
-                                 .append(" blob=").append(blobName)
-                                 .append(" wrappedLen=").append(wrappedKeyBytes.length)
-                                 .append(": ").append(e.getClass().getSimpleName())
-                                 .append(" — ").append(e.getMessage()).append("\n");
+        for (String alias : aliasList) {
+            Key key;
+            try {
+                key = ks.getKey(alias, null);
+            } catch (Exception e) {
+                debugLog.append("  [FAIL] alias=").append(alias).append(": ").append(Causes.describe(e)).append("\n");
+                continue;
+            }
+            if (key instanceof PrivateKey && "RSA".equals(key.getAlgorithm())) {
+                appendRsaSelfTest(alias, (PrivateKey) key, ks.getCertificate(alias), debugLog);
+                for (KeyUnwrapSweep.Candidate candidate : KeyUnwrapSweep.unwrapAll(
+                        alias, (PrivateKey) key, blobs,
+                        new String[] {"AndroidKeyStoreBCWorkaround", null}, debugLog)) {
+                    keys.add(new SecretKeySpec(candidate.key, "AES"));
+                    labels.add(candidate.label);
+                }
+            } else if (key instanceof SecretKey && "AES".equals(key.getAlgorithm())) {
+                keys.add((SecretKey) key);
+                labels.add("keystore AES key alias=" + alias + " used directly");
+                for (Map.Entry<String, Map<String, byte[]>> file : keyStorageEntries.entrySet()) {
+                    for (Map.Entry<String, byte[]> iv : file.getValue().entrySet()) {
+                        if (iv.getValue().length < 12 || iv.getValue().length > 16) continue;
+                        for (Map.Entry<String, byte[]> wrapped : file.getValue().entrySet()) {
+                            if (wrapped.getKey().equals(iv.getKey()) || wrapped.getValue().length < 32) continue;
+                            String route = "keystore AES key alias=" + alias + " iv=" + file.getKey() + "::" + iv.getKey()
+                                    + " blob=" + file.getKey() + "::" + wrapped.getKey();
+                            try {
+                                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv.getValue()));
+                                byte[] appKey = cipher.doFinal(wrapped.getValue());
+                                if (appKey.length == 16 || appKey.length == 24 || appKey.length == 32) {
+                                    keys.add(new SecretKeySpec(appKey, "AES"));
+                                    labels.add(route);
+                                    debugLog.append("  [UNWRAP] OK ").append(route).append("\n");
+                                }
+                            } catch (Exception e) {
+                                debugLog.append("  [FAIL] ").append(route).append(": ").append(Causes.describe(e)).append("\n");
+                            }
+                        }
                     }
                 }
             }
         }
+        debugLog.append("  [INFO] AES keys to try on the stored entries: ").append(keys.size()).append("\n");
 
         RecoveredEntries enumerated = new RecoveredEntries();
-        for (String[] storageAlgos : storagePasses) {
-            for (int i = 0; i < unwrappedKeys.size(); i++) {
-                for (String storageAlgo : storageAlgos) {
-                    Map<String, ?> candidates = unrecovered(storedData, enumerated);
-                    if (candidates.isEmpty()) {
-                        return enumerated.values();
+        for (boolean authenticatedPass : new boolean[] {true, false}) {
+            for (Map.Entry<String, Object> entry : unrecovered(storedData, enumerated).entrySet()) {
+                String name = logicalName(entry.getKey());
+                if (!(entry.getValue() instanceof String)) continue;
+                byte[] stored;
+                try {
+                    stored = Base64.decode((String) entry.getValue(), 0);
+                } catch (RuntimeException e) {
+                    if (authenticatedPass) debugLog.append("  [FAIL] ").append(name).append(": stored value is not base64\n");
+                    continue;
+                }
+                if (authenticatedPass) {
+                    String clear = Plaintext.readable(stored);
+                    if (clear != null && (clear.startsWith("{") || clear.startsWith("["))) {
+                        Map<String, String> one = new HashMap<>();
+                        one.put(name, clear);
+                        enumerated.merge("KEYSTORE_ENUM stored without encryption", one, debugLog);
+                        continue;
                     }
-                    Map<String, String> result = tryDecryptWithRawAesKey(
-                            unwrappedKeys.get(i), storageAlgo, candidates, debugLog);
-                    debugLog.append("  [STORAGE] ").append(unwrappedLabels.get(i))
-                             .append(" storage=").append(storageAlgo)
-                             .append(" → ").append(result.size()).append(" key(s) decrypted\n");
-                    enumerated.merge("KEYSTORE_ENUM " + unwrappedLabels.get(i) + " storage=" + storageAlgo,
-                            result, debugLog);
+                }
+                for (int i = 0; i < keys.size() && !enumerated.contains(name); i++) {
+                    StringBuilder errors = new StringBuilder();
+                    RawKeyDecryptor.Result result = authenticatedPass
+                            ? RawKeyDecryptor.authenticated(keys.get(i), stored, errors)
+                            : RawKeyDecryptor.unauthenticated(keys.get(i), stored, errors);
+                    if (result == null) {
+                        debugLog.append("  [FAIL] ").append(name).append(" <- ").append(labels.get(i))
+                                .append(": {").append(errors).append("}\n");
+                        continue;
+                    }
+                    Map<String, String> one = new HashMap<>();
+                    one.put(name, result.text);
+                    enumerated.merge("KEYSTORE_ENUM " + labels.get(i) + " storage=" + result.mode
+                            + (result.authenticated ? "" : " (NOT AUTHENTICATED, accepted because it reads as text)"),
+                            one, debugLog);
                 }
             }
         }
 
         if (enumerated.isEmpty()) {
-            debugLog.append("  [INFO] No Keystore alias could decrypt any data\n");
+            debugLog.append("  [INFO] No Keystore key could decrypt any stored entry\n");
         }
         return enumerated.values();
     }
 
-    /**
-     * Attempts to decrypt all stored data entries using the supplied raw AES key.
-     * Tries the algorithm's native IV size first (GCM=12, CBC=16), then the opposite
-     * size as a fallback — real FSS data uses the native size, but historical
-     * migrations have shipped inconsistent variants, so both are worth a shot.
-     * Returns only successfully decrypted entries; per-entry failures are logged.
-     */
-    private Map<String, String> tryDecryptWithRawAesKey(
-            SecretKey aesKey, String algorithm,
-            Map<String, ?> storedData, StringBuilder debugLog) {
-
-        Map<String, String> result = new HashMap<>();
-        // Storage algorithms seen in fss9/fss10 wire history + exploratory fallbacks:
-        //   - AES/GCM/NoPadding: 12-byte IV (real wire format per StorageCipherImplementationGCM) + 16-byte fallback
-        //   - AES/CBC/PKCS7Padding: 16-byte IV (real wire format per StorageCipherImplementationAES18)
-        //   - AES/CBC/NoPadding: 16-byte IV (some custom forks strip PKCS7 themselves)
-        //   - AES/CTR/NoPadding: 16-byte IV (not in upstream history, low-cost brute-force inclusion)
-        // For GCM we try the native-width IV first then the opposite as belt-and-suspenders.
-        boolean isGCM = "AES/GCM/NoPadding".equals(algorithm);
-        boolean isCTR = "AES/CTR/NoPadding".equals(algorithm);
-        boolean isCBCPkcs7 = "AES/CBC/PKCS7Padding".equals(algorithm);
-        boolean isCBCNoPad = "AES/CBC/NoPadding".equals(algorithm);
-        int[] ivSizes = isGCM ? new int[]{12, 16} : new int[]{16};
-
-        for (Map.Entry<String, ?> entry : storedData.entrySet()) {
-            String fullKey = entry.getKey();
-            if (!fullKey.contains(config.getSharedPreferencesKeyPrefix())) continue;
-
-            String actualKey = fullKey.replaceFirst(
-                    config.getSharedPreferencesKeyPrefix() + '_', "");
-            boolean isBackup = actualKey.endsWith("_BACKUP");
-            if (isBackup) {
-                actualKey = actualKey.substring(0, actualKey.length() - "_BACKUP".length());
-                if (result.containsKey(actualKey)) continue;
-            }
-
-            String rawValue = (String) entry.getValue();
-            if (rawValue == null) continue;
-
-            byte[] encryptedData;
-            try {
-                encryptedData = Base64.decode(rawValue, 0);
-            } catch (Exception e) {
-                debugLog.append("  [FAIL] ").append(actualKey)
-                         .append(": Base64 decode failed: ").append(e.getMessage()).append("\n");
-                continue;
-            }
-
-            boolean decrypted = false;
-            // Collect per-ivSize errors so the log distinguishes wrong-key from
-            // wrong-IV. Previous behavior only surfaced the LAST attempt's error.
-            List<String> attemptErrors = new ArrayList<>();
-            for (int ivSize : ivSizes) {
-                if (encryptedData.length < ivSize) {
-                    attemptErrors.add("ivSize=" + ivSize + ": data shorter than IV ("
-                            + encryptedData.length + " < " + ivSize + ")");
+    private void appendRsaSelfTest(String alias, PrivateKey privateKey, Certificate certificate, StringBuilder debugLog) {
+        if (certificate == null) {
+            debugLog.append("  [SELFTEST] alias=").append(alias).append(": no certificate, public key unavailable\n");
+            return;
+        }
+        Object[][] modes = {
+            {"OAEP(SHA-256,MGF1-SHA-1)", "RSA/ECB/OAEPPadding",
+                new OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT)},
+            {"OAEP(SHA-256,MGF1-SHA-256)", "RSA/ECB/OAEPPadding",
+                new OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT)},
+            {"PKCS1", "RSA/ECB/PKCS1Padding", null},
+        };
+        boolean anyWorks = false;
+        for (Object[] mode : modes) {
+            String name = (String) mode[0];
+            String transformation = (String) mode[1];
+            AlgorithmParameterSpec spec = (AlgorithmParameterSpec) mode[2];
+            for (boolean pluginWrap : new boolean[] {true, false}) {
+                String label = "  [SELFTEST] alias=" + alias + " mode=" + name
+                        + " wrap=" + (pluginWrap ? "plugin" : "software") + ": ";
+                byte[] probe = new byte[16];
+                new SecureRandom().nextBytes(probe);
+                byte[] wrapped;
+                try {
+                    Cipher wrap;
+                    PublicKey publicKey;
+                    if (pluginWrap) {
+                        wrap = Cipher.getInstance(transformation, "AndroidKeyStoreBCWorkaround");
+                        publicKey = certificate.getPublicKey();
+                    } else {
+                        wrap = Cipher.getInstance(transformation);
+                        publicKey = KeyFactory.getInstance("RSA").generatePublic(
+                                new X509EncodedKeySpec(certificate.getPublicKey().getEncoded()));
+                    }
+                    if (spec == null) {
+                        wrap.init(Cipher.ENCRYPT_MODE, publicKey);
+                    } else {
+                        wrap.init(Cipher.ENCRYPT_MODE, publicKey, spec);
+                    }
+                    wrapped = wrap.doFinal(probe);
+                } catch (Exception e) {
+                    debugLog.append(label).append("could not wrap: ").append(Causes.describe(e)).append("\n");
                     continue;
                 }
                 try {
-                    byte[] iv = Arrays.copyOfRange(encryptedData, 0, ivSize);
-                    byte[] payload = Arrays.copyOfRange(encryptedData, ivSize, encryptedData.length);
-
-                    byte[] decryptedBytes;
-                    if (isGCM) {
-                        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                        cipher.init(Cipher.DECRYPT_MODE, aesKey, new GCMParameterSpec(128, iv));
-                        decryptedBytes = cipher.doFinal(payload);
-                    } else if (isCTR) {
-                        Cipher cipher = Cipher.getInstance("AES/CTR/NoPadding");
-                        cipher.init(Cipher.DECRYPT_MODE, aesKey, new IvParameterSpec(iv));
-                        decryptedBytes = cipher.doFinal(payload);
-                    } else if (isCBCNoPad) {
-                        Cipher cipher = Cipher.getInstance("AES/CBC/NoPadding");
-                        cipher.init(Cipher.DECRYPT_MODE, aesKey, new IvParameterSpec(iv));
-                        decryptedBytes = cipher.doFinal(payload);
-                    } else if (isCBCPkcs7) {
-                        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS7Padding");
-                        cipher.init(Cipher.DECRYPT_MODE, aesKey, new IvParameterSpec(iv));
-                        decryptedBytes = cipher.doFinal(payload);
+                    Cipher unwrap = Cipher.getInstance(transformation, "AndroidKeyStoreBCWorkaround");
+                    if (spec == null) {
+                        unwrap.init(Cipher.DECRYPT_MODE, privateKey);
                     } else {
-                        attemptErrors.add("unsupported algorithm: " + algorithm);
-                        break;
+                        unwrap.init(Cipher.DECRYPT_MODE, privateKey, spec);
                     }
-
-                    result.put(actualKey, new String(decryptedBytes, charset));
-                    debugLog.append("  [OK] ").append(actualKey)
-                             .append(": Decrypted (alg=").append(algorithm)
-                             .append(", ivSize=").append(ivSize).append(")\n");
-                    decrypted = true;
-                    break;
+                    byte[] back = unwrap.doFinal(wrapped);
+                    if (Arrays.equals(probe, back)) {
+                        anyWorks = true;
+                        debugLog.append(label).append("ROUND TRIP OK\n");
+                    } else {
+                        debugLog.append(label).append("round trip returned different bytes\n");
+                    }
                 } catch (Exception e) {
-                    attemptErrors.add("ivSize=" + ivSize + ": "
-                            + e.getClass().getSimpleName() + " — " + e.getMessage());
+                    debugLog.append(label).append("could not unwrap: ").append(Causes.describe(e)).append("\n");
                 }
-            }
-            if (!decrypted) {
-                debugLog.append("  [FAIL] ").append(actualKey).append(" (").append(algorithm).append("):");
-                for (String err : attemptErrors) {
-                    debugLog.append(" {").append(err).append("}");
-                }
-                debugLog.append("\n");
             }
         }
-
-        return result;
+        debugLog.append("  [SELFTEST] alias=").append(alias).append(anyWorks
+                ? ": the key works on this device. A blob it cannot unwrap was made for another key or other parameters.\n"
+                : ": the key cannot unwrap even its own fresh output. The key or the keystore is not usable on this device.\n");
     }
 
     /**
@@ -2105,6 +2142,7 @@ public class FlutterSecureStorage {
                                  .append(" digests=").append(Arrays.toString(info.getDigests()))
                                  .append(" insideSecureHw=").append(info.isInsideSecureHardware())
                                  .append("\n");
+                        DeviceInventory.appendKeyDetails(ks.getCertificate(alias), info, debugLog);
                     } catch (Exception keyInfoErr) {
                         debugLog.append("      [KeyInfo unavailable: ")
                                  .append(keyInfoErr.getClass().getSimpleName())
